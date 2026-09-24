@@ -1,0 +1,1 @@
+{"name":"twitter-video-filter","private":true,"scripts":{"test":"node --test"},"devDependencies":{"jsdom":"^26.1.0"}}

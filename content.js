@@ -28,6 +28,10 @@
   let lastPath = window.location.pathname;
   let scrollTimeout;
   let observer;
+  let homePosition;
+  let restoreFrame;
+  let restoreUntil = 0;
+  let restoring = false;
 
   /**
    * Install route-scoped CSS before tweets render to reduce visible reflow.
@@ -38,21 +42,15 @@
     const style = document.createElement('style');
     style.id = STYLE_ID;
 
-    const cssHasSelectors = VIDEO_SELECTORS
-      .map(selector =>
-        `html[${ROUTE_ATTR}="${HOME_ROUTE}"] ${CELL_SELECTOR}:has(${TWEET_SELECTOR} ${selector})`
-      )
-      .join(',\n');
-
+    // Keep a measurable row for X's virtualizer. Zero-height/display:none rows
+    // can leave its cached offsets inconsistent after back navigation.
     style.textContent = `
-html[${ROUTE_ATTR}="${HOME_ROUTE}"] .${FILTERED_CLASS} {
-  display: none !important;
-}
-
-@supports selector(:has(*)) {
-${cssHasSelectors} {
-  display: none !important;
-}
+html[${ROUTE_ATTR}="${HOME_ROUTE}"] .${FILTERED_CLASS}:not([role="dialog"] *) {
+  height: 1px !important;
+  min-height: 1px !important;
+  overflow: hidden !important;
+  visibility: hidden !important;
+  pointer-events: none !important;
 }
 `;
 
@@ -80,11 +78,10 @@ ${cssHasSelectors} {
 
     if (routeState === HOME_ROUTE) {
       filterVideoPosts();
+    } else {
+      cancelRestoration();
+      clearFilteredTweets();
     }
-
-    // Keep classifications on X's cached timeline while another route is open.
-    // The route-scoped CSS makes them inert off /home and reapplies them before
-    // the cached timeline paints when the user navigates back.
   }
 
   /**
@@ -136,11 +133,18 @@ ${cssHasSelectors} {
     clearTweetHiddenState(tweet);
   }
 
+  function clearFilteredTweets() {
+    document.querySelectorAll(`${TWEET_SELECTOR}[data-video-filtered]`)
+      .forEach(clearTweetHiddenState);
+    document.querySelectorAll(`.${FILTERED_CLASS}`)
+      .forEach(element => element.classList.remove(FILTERED_CLASS));
+  }
+
   /**
    * Classify and hide/show one tweet.
    */
   function processTweet(tweet) {
-    if (containsVideo(tweet)) {
+    if (!tweet.closest('[role="dialog"]') && containsVideo(tweet)) {
       hideTweet(tweet);
     } else {
       showTweet(tweet);
@@ -152,6 +156,11 @@ ${cssHasSelectors} {
    */
   function filterVideoPosts() {
     if (!isHomeTimeline()) return;
+    document.querySelectorAll(`.${FILTERED_CLASS}`).forEach(element => {
+      if (!element.matches(TWEET_SELECTOR) && !element.querySelector(TWEET_SELECTOR)) {
+        element.classList.remove(FILTERED_CLASS);
+      }
+    });
     document.querySelectorAll(TWEET_SELECTOR).forEach(processTweet);
   }
 
@@ -161,7 +170,6 @@ ${cssHasSelectors} {
   function checkRouteChange() {
     if (window.location.pathname === lastPath) return;
 
-    lastPath = window.location.pathname;
     syncRouteState();
   }
 
@@ -171,29 +179,24 @@ ${cssHasSelectors} {
   function setupObserver() {
     if (observer) return observer;
 
-    observer = new MutationObserver((mutations) => {
+    observer = new MutationObserver(() => {
       checkRouteChange();
 
-      if (!isHomeTimeline()) return;
-
-      const tweetsToCheck = new Set();
-
-      for (const mutation of mutations) {
-        for (const node of mutation.addedNodes) {
-          if (node.nodeType !== Node.ELEMENT_NODE) continue;
-
-          const tweetAncestor = node.closest(TWEET_SELECTOR);
-          if (tweetAncestor) tweetsToCheck.add(tweetAncestor);
-          node.querySelectorAll(TWEET_SELECTOR).forEach(t => tweetsToCheck.add(t));
-        }
+      if (!isHomeTimeline()) {
+        clearFilteredTweets();
+        return;
       }
 
-      tweetsToCheck.forEach(processTweet);
+      // X only mounts a small window of rows. Reconcile that window in one
+      // batch, including removed media and reused/emptied cells.
+      filterVideoPosts();
     });
 
     observer.observe(document.body, {
       childList: true,
-      subtree: true
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['data-testid', 'aria-label', 'href', 'role']
     });
 
     return observer;
@@ -202,18 +205,82 @@ ${cssHasSelectors} {
   function setupScrollListener() {
     window.addEventListener('scroll', () => {
       if (!isHomeTimeline()) return;
+      if (!restoring) rememberPosition();
 
       clearTimeout(scrollTimeout);
       scrollTimeout = setTimeout(filterVideoPosts, 100);
     }, { passive: true });
   }
 
+  function tweetKey(tweet) {
+    // The timestamp belongs to the outer tweet, unlike quoted status links.
+    return tweet.querySelector('time')?.closest('a')?.getAttribute('href');
+  }
+
+  function rememberPosition() {
+    if (!isHomeTimeline() || restoring) return;
+    const tweet = [...document.querySelectorAll(TWEET_SELECTOR)].find(element => {
+      const rect = element.getBoundingClientRect();
+      return !getTweetContainer(element).classList.contains(FILTERED_CLASS) &&
+        !element.closest('[role="dialog"]') && rect.height > 1 &&
+        rect.bottom > 100 && rect.top < window.innerHeight && tweetKey(element);
+    });
+    if (tweet) homePosition = {
+      key: tweetKey(tweet), top: tweet.getBoundingClientRect().top,
+      y: window.scrollY, entry: window.navigation?.currentEntry?.key
+    };
+  }
+
+  function cancelRestoration() {
+    cancelAnimationFrame(restoreFrame);
+    restoring = false;
+  }
+
+  function restorePosition() {
+    cancelAnimationFrame(restoreFrame);
+    if (!restoring || !homePosition || !isHomeTimeline()) return;
+    if (performance.now() >= restoreUntil) {
+      cancelRestoration();
+      return;
+    }
+    filterVideoPosts();
+    const tweet = [...document.querySelectorAll(TWEET_SELECTOR)].find(element =>
+      tweetKey(element) === homePosition.key &&
+      !getTweetContainer(element).classList.contains(FILTERED_CLASS));
+    const rect = tweet?.getBoundingClientRect();
+    // X can remount the timeline asynchronously. Seed its virtualizer with the
+    // old position, then follow the actual tweet while row heights settle.
+    const y = rect?.height > 1
+      ? window.scrollY + rect.top - homePosition.top : homePosition.y;
+    if (Math.abs(window.scrollY - y) > 1) window.scrollTo({ top: y, behavior: 'instant' });
+    restoreFrame = requestAnimationFrame(restorePosition);
+  }
+
+  function handleReturn() {
+    syncRouteState();
+    if (!isHomeTimeline() || !homePosition) return;
+    const entry = window.navigation?.currentEntry?.key;
+    if (entry && homePosition.entry && entry !== homePosition.entry) return;
+    restoring = true;
+    restoreUntil = performance.now() + 2000;
+    restorePosition();
+  }
+
   function setupNavigationListeners() {
-    window.addEventListener('popstate', syncRouteState);
+    window.addEventListener('popstate', handleReturn);
     window.addEventListener('hashchange', syncRouteState);
+    document.addEventListener('click', rememberPosition, true);
+    // Never fight a user who starts scrolling during restoration.
+    for (const type of ['wheel', 'touchstart', 'pointerdown', 'keydown']) {
+      window.addEventListener(type, cancelRestoration, { passive: true });
+    }
 
     if ('navigation' in window) {
-      window.navigation.addEventListener('currententrychange', syncRouteState);
+      window.navigation.addEventListener('navigate', rememberPosition);
+      window.navigation.addEventListener('currententrychange', event => {
+        if (event.navigationType === 'traverse') handleReturn();
+        else syncRouteState();
+      });
       window.navigation.addEventListener('navigatesuccess', syncRouteState);
     }
   }
