@@ -138,3 +138,50 @@ test('Navigation API restores only the saved history entry and leaving cancels p
   env.frame();
   assert.equal(env.w.scrollY, 0);
 });
+
+// Structure observed in X's redesigned timeline (no data-testid attributes).
+const modernTweet = (media = '') => `<ul><li data-index="0"><div role="article"><article role="none"><a id="post-time" href="/person/status/123">1h</a>${media}</article></div></li></ul>`;
+test('redesigned timeline hides whole rows for quoted videos and unloaded video placeholders', async t => {
+  const env = setup(t, modernTweet('<div class="embedded-tweet" role="link"><article><video></video></article></div>'));
+  const row = env.w.document.querySelector('li');
+  const post = env.w.document.querySelector('[role="article"]');
+  assert.ok(row.classList.contains(hidden));
+  assert.equal(env.w.getComputedStyle(row).height, '1px');
+  assert.equal(post.dataset.videoFiltered, 'true');
+  assert.equal(env.article().dataset.videoFiltered, undefined);
+  env.article().querySelector('.embedded-tweet').remove();
+  await env.flush();
+  assert.equal(row.classList.contains(hidden), false);
+  const placeholder = env.w.document.createElement('div');
+  placeholder.setAttribute('role', 'group');
+  post.append(placeholder);
+  await env.flush();
+  placeholder.setAttribute('aria-label', 'Video');
+  await env.flush();
+  assert.ok(row.classList.contains(hidden));
+  env.route('/person/status/123');
+  assert.equal(row.classList.contains(hidden), false);
+  assert.equal(post.dataset.videoFiltered, undefined);
+  env.route('/home', true);
+  assert.ok(row.classList.contains(hidden));
+  post.remove();
+  await env.flush();
+  assert.equal(row.classList.contains(hidden), false);
+});
+test('redesigned text/photo rows and videos in dialogs remain visible', t => {
+  const env = setup(t, modernTweet('<img alt="Image">') + `<div role="dialog">${modernTweet('<video></video>')}</div>`);
+  assert.equal(env.w.document.querySelectorAll(`.${hidden}`).length, 0);
+});
+test('redesigned timestamp links retain scroll restoration with quoted timestamps', t => {
+  const env = setup(t, modernTweet('<article><a href="/quoted/status/456"><time>yesterday</time></a></article>'));
+  const post = env.w.document.querySelector('[role="article"]');
+  post.getBoundingClientRect = () => ({top: 120, bottom: 320, height: 200});
+  env.w.scrollY = 400;
+  env.w.dispatchEvent(new env.w.Event('scroll'));
+  env.route('/person/status/123');
+  env.w.document.body.innerHTML = modernTweet();
+  env.w.scrollY = 0;
+  env.w.document.querySelector('[role="article"]').getBoundingClientRect = () => ({top: 250, bottom: 450, height: 200});
+  env.route('/home', true);
+  assert.equal(env.w.scrollY, 130);
+});

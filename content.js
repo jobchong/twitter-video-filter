@@ -10,13 +10,16 @@
     '[data-testid="videoComponent"]',
     '[data-testid="playButton"]',
     '[aria-label*="Embedded video"]',
+    '[role="group"][aria-label="Video"]',
     '[data-testid="card.wrapper"] video',
     '[data-testid="tweetPhoto"] video'
   ];
 
   // Selector for tweet articles
-  const TWEET_SELECTOR = 'article[data-testid="tweet"]';
-  const CELL_SELECTOR = '[data-testid="cellInnerDiv"]';
+  // X's newer timeline uses role=article and virtualized list items instead
+  // of the old test IDs. Inner/quoted <article> elements are not timeline posts.
+  const TWEET_SELECTOR = ':is(article[data-testid="tweet"], [role="article"])';
+  const CELL_SELECTOR = ':is([data-testid="cellInnerDiv"], li[data-index])';
   const FILTERED_CLASS = 'twitter-video-filter-hidden';
   const ROUTE_ATTR = 'data-twitter-video-filter-route';
   const HOME_ROUTE = 'home';
@@ -214,7 +217,8 @@ html[${ROUTE_ATTR}="${HOME_ROUTE}"] .${FILTERED_CLASS}:not([role="dialog"] *) {
 
   function tweetKey(tweet) {
     // The timestamp belongs to the outer tweet, unlike quoted status links.
-    return tweet.querySelector('time')?.closest('a')?.getAttribute('href');
+    return (tweet.querySelector('a[id$="-time"][href*="/status/"]') ||
+      tweet.querySelector('time')?.closest('a'))?.getAttribute('href');
   }
 
   function rememberPosition() {
